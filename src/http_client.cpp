@@ -735,6 +735,7 @@ size_t HttpClient::curl_write_async_done(void *context, curl_socket_t item) {
         if(!output) {
             // if the callback returns false, don't send response, early return
             //LOG(INFO) << "async_res_done_callback returned false";
+            close(item);
             return 0;
         }
     }
