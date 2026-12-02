@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 #include "http_client.h"
+#include "http_server.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -122,6 +123,10 @@ public:
         return connections.load();
     }
 
+    size_t open_connection_count() {
+        return connections.load() - ended_connections.load();
+    }
+
     std::vector<recorded_request_t> requests() {
         std::lock_guard<std::mutex> lock(mutex);
         return recorded;
@@ -177,6 +182,7 @@ private:
         sigaddset(&blocked_signals, SIGPIPE);
         pthread_sigmask(SIG_BLOCK, &blocked_signals, nullptr);
         self->handle_connection(fd);
+        self->ended_connections++;
     }
 
     void accept_loop() {
@@ -310,6 +316,7 @@ private:
     SSL_CTX* ssl_ctx = nullptr;
     std::atomic<bool> running{false};
     std::atomic<size_t> connections{0};
+    std::atomic<size_t> ended_connections{0};
     std::thread accept_thread;
     std::mutex mutex;
     std::vector<std::thread> conn_threads;
@@ -482,6 +489,44 @@ TEST(HttpClientPoolTest, EveryHandlePathBalancesTheLiveCount) {
     // three of the four calls reached the server, the refused connect never did
     const std::vector<recorded_request_t> requests = server.requests();
     ASSERT_EQ(3, requests.size());
+
+    server.stop();
+}
+
+static bool skip_final_response(const std::shared_ptr<http_req>& req, const std::shared_ptr<http_res>& res) {
+    return false;
+}
+
+static bool drop_stream_message(void* data) {
+    delete static_cast<async_req_res_t*>(data);
+    return true;
+}
+
+TEST(HttpClientPoolTest, SseClosesItsConnectionWhenTheDoneCallbackSkipsTheResponse) {
+    test_local_server_t server(false);
+    ASSERT_TRUE(server.start());
+    HttpServer http_server("test", "127.0.0.1", 0, "", "", 0, false, {}, nullptr);
+    http_server.on(HttpServer::STREAM_RESPONSE_MESSAGE, drop_stream_message);
+
+    constexpr size_t STREAMS = 50;
+    for(size_t i = 0; i < STREAMS; i++) {
+        auto req = std::make_shared<http_req>();
+        req->async_res_done_callback = skip_final_response;
+        auto res = std::make_shared<http_res>(nullptr);
+        res->is_alive = true;
+        // no event loop runs here, so mark the previous chunk as flushed
+        res->notify();
+        ASSERT_EQ(200, HttpClient::post_response_sse(server.base_url() + "/sse", "{}", {}, 5000, req, res,
+                                                     &http_server));
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(server.open_connection_count() != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    ASSERT_EQ(STREAMS, server.requests().size());
+    ASSERT_EQ(0, server.open_connection_count());
 
     server.stop();
 }
